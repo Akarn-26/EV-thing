@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+itsdangerous
+numpy
+scipy
+# optional, only for real boards:
+# pyserial
+# paho-mqtt
