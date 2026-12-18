@@ -1,11 +1,21 @@
 import csv, io, hashlib, hmac, os, secrets, sqlite3, time, threading
-from contextlib import closing
+T_BOOT = time.time()
+def log(m): print(f"[boot +{time.time() - T_BOOT:.1f}s] {m}", flush=True)   # shows up in Render's Logs tab
+from contextlib import closing, asynccontextmanager
 from fastapi import FastAPI, Request, Depends, HTTPException, Body
 from starlette.middleware.sessions import SessionMiddleware
+log("fastapi loaded")
 import engine as E, esp32
+log("engine loaded")
 
-HERE = os.path.dirname(os.path.abspath(__file__)); DB = f"{HERE}/ev.db"; CSV = f"{HERE}/data/base_load.csv"
-app = FastAPI(); app.add_middleware(SessionMiddleware, secret_key=os.environ.get("SECRET_KEY", "dev-only-change-me"))
+HERE = os.path.dirname(os.path.abspath(__file__)); DB = f"{HERE}/ev.db"; CSV = f"{HERE}/data/base_load.csv"; BASE_JSON = os.environ.get("BASE_JSON") or f"{HERE}/data/rwa_user_predictions_24h.json"
+
+@asynccontextmanager
+async def lifespan(_):
+    threading.Thread(target=E.warmup, daemon=True).start()     # optimizer loads after the port is open
+    log("startup complete"); yield
+
+app = FastAPI(lifespan=lifespan); app.add_middleware(SessionMiddleware, secret_key=os.environ.get("SECRET_KEY", "dev-only-change-me"))
 LOCK = threading.Lock()
 SIM = dict(on=False, t0=0, spd=10, slot=0, bd={}, soc={}, st={}, posted=set(), run=0)
 
@@ -41,9 +51,15 @@ def chk(r, role):
 def rwa(r: Request): chk(r, "rwa")
 def res(r: Request): chk(r, "resident")
 def cfg(): return {r["k"]: r["v"] for r in q("select * from config")}
-def state():
-    c = cfg(); b = E.load_base(CSV, c["base_scale"]); ev = q("select * from evs order by id")
-    U, C = E.schedule(ev, c, b, False), E.schedule(ev, c, b, True); return c, b, ev, U, C, E.credits(ev, c, U, C)
+_ST = {}
+def _mt(p):
+    try: return os.path.getmtime(p)
+    except OSError: return 0
+def state():                    # cached: the LP only re-runs when settings, EVs or data files change (status polls every 1.5 s)
+    c = cfg(); ev = q("select * from evs order by id"); key = repr((c, ev, _mt(CSV), _mt(BASE_JSON), E.ENGINE)); s = _ST.get("s")
+    if s and s[0] == key: return s[1]
+    b = E.load_base(CSV, c["base_scale"]); U, C = E.schedule(ev, c, b, False), E.schedule(ev, c, b, True)
+    val = (c, b, ev, U, C, E.credits(ev, c, U, C)); _ST["s"] = (key, val); return val
 def balance(eid): return sum(r["credits"] for r in q("select credits from ledger where ev_id=?", eid))
 def pcredit(c, cr):
     return E.per_credit(c, sum(r["credits"] for r in q("select credits from ledger where credits>0 and type='DEFER'")) + sum(x["credits"] for x in cr.values()))
@@ -176,7 +192,14 @@ def status(r: Request):
         live.append(dict(id=e["id"], flat=e["flat"], soc=SIM["soc"].get(e["id"], e["soc0"]), state=st, kw=round(kw, 1), why=w, tgt=e["tgt"], left=max(0, round((e["tgt"] - SIM["soc"].get(e["id"], e["soc0"])) * e["bat"] / e["mk"], 1)) if st != "travelling" else None))
     return dict(on=SIM["on"], slot=SIM["slot"], clock=E.hhmm(min(SIM["slot"], E.N - 1)), started=SIM["run"] > 0, live=live, board=("USB" if esp32.PORTS else "MQTT" if esp32.MQTT_NODES else "fake"), engine=E.ENGINE)
 
+@app.get("/healthz")           # set this as the Health Check Path on Render
+def healthz(): return dict(ok=True)
+
 from fastapi.staticfiles import StaticFiles
-init(); app.mount("/", StaticFiles(directory=f"{HERE}/static", html=True))
+init(); log("database ready")
+if os.path.isdir(f"{HERE}/static"): app.mount("/", StaticFiles(directory=f"{HERE}/static", html=True))
+else: log("WARNING: static/ folder not found, front end will not be served")
+if os.environ.get("SECRET_KEY") is None: log("WARNING: SECRET_KEY not set, using the insecure default")
 if __name__ == "__main__":
-    import uvicorn; uvicorn.run(app, host="127.0.0.1", port=8000)
+    import uvicorn; uvicorn.run(app, host="0.0.0.0" if "PORT" in os.environ else "127.0.0.1", port=int(os.environ.get("PORT", 8000)))
+
