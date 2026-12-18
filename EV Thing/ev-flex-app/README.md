@@ -297,5 +297,3 @@ Run one server process only. The demo clock and board state live in memory.
 ## Credits
 
 Built by the DFP-31 team (IIITDM Jabalpur). App layer (screens, login, database, credits, demo): Alok Karn. The scheduling code in `vendor/src` is copied from the team's scheduler repository and keeps that project's license and authorship.
-
-Add a `LICENSE` file before publishing.
