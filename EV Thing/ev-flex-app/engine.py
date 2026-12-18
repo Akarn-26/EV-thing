@@ -1,5 +1,5 @@
 """All calculations: CSV load, scheduler (E2), credits (D1), hosting simulator (C2). 15-minute slots, 18:00 to 08:00."""
-import csv, json, math, os, random
+import csv, json, math, os, random, time
 S, T0, N = 0.25, 18, 56
 
 def hhmm(i): m = T0 * 60 + i * 15; return f"{(m // 60) % 24:02d}:{m % 60:02d}"
@@ -30,7 +30,7 @@ def gen(n, seed, mix=(.2, .3, .5)):   # ASSUMED EVs; mix = share of Strict / Bal
 
 def inpeak(i, c): return c["peak_start"] <= (T0 + i * S) % 24 < c["peak_end"]
 
-def schedule(evs, c, base, coord):
+def schedule_simple(evs, c, base, coord):
     """coord=False: baseline, everyone charges at full power on plug-in.
     coord=True: Strict/Boost first, then earliest departure; each EV fills slots under limit x margin.
     Strict = as early as possible. Balanced = avoids peak hours if it has slack. Flexible = lowest-load slots."""
@@ -70,15 +70,30 @@ def hosting(n, c, base):
     v = "Safe" if pk <= c["limit"] * c["margin"] and not C[2] else "Marginal" if pk <= c["limit"] else "Upgrade needed"
     return dict(verdict=v, peak=round(pk), uncoord_peak=round(max(U[1])), violations=sum(x > c["limit"] for x in U[1]), missed=len(C[2]))
 
-# Engine switch. Default: Yash's LP optimizer (copy kept in vendor/, no other repo needed). Falls back to the simple rule if it fails.
-# ENGINE=simple forces the simple rule.
-ENGINE = "simple"
-_simple = schedule
-if os.environ.get("ENGINE", "lp") != "simple":
-    try:
-        import yash_engine
-        ENGINE = "lp"
-        def schedule(evs, c, base, coord):
-            try: return yash_engine.schedule(evs, c, base, coord, _simple)
-            except Exception: return _simple(evs, c, base, coord)
-    except Exception: pass
+# Engine switch. Default: Yash's LP optimizer (copy kept in vendor/). Falls back to the simple rule if it fails.
+# ENGINE=simple forces the simple rule. The optimizer is imported lazily (see warmup) so the web server can open its port first.
+ENGINE = "simple" if os.environ.get("ENGINE", "lp") == "simple" else "lp"
+_simple, _lp = schedule_simple, None
+
+def _load_lp():
+    global _lp
+    if _lp is None:
+        import yash_engine; _lp = yash_engine
+    return _lp
+
+def warmup():
+    """Load the optimizer in a background thread right after startup."""
+    global ENGINE
+    if ENGINE == "simple": return
+    t = time.time()
+    try: _load_lp(); print(f"[engine] LP optimizer loaded in {time.time() - t:.1f}s", flush=True)
+    except Exception as ex: ENGINE = "simple"; print(f"[engine] LP optimizer unavailable ({ex!r}); using simple scheduler", flush=True)
+
+def schedule(evs, c, base, coord):
+    global ENGINE
+    if not coord or ENGINE == "simple": return _simple(evs, c, base, coord)
+    try: lp = _load_lp()
+    except Exception: ENGINE = "simple"; return _simple(evs, c, base, coord)
+    try: return lp.schedule(evs, c, base, coord, _simple)
+    except Exception: return _simple(evs, c, base, coord)
+
