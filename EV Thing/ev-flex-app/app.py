@@ -127,7 +127,9 @@ def settings(d: dict = Body(...)):
     return dict(ok=True)
 @app.get("/api/hosting", dependencies=[Depends(rwa)])
 def hosting(n: int = 10):
-    c = cfg(); b = E.load_base(CSV, c["base_scale"]); n = max(1, min(60, n)); key = (n, repr(c), tuple(b), E.ENGINE)
+    c = cfg(); b = E.load_base(CSV, c["base_scale"]); 
+    if not 1 <= n <= 60: raise HTTPException(400, "Enter a whole number of chargers from 1 to 60.")
+    key = (n, repr(c), tuple(b), E.ENGINE)
     if key not in _H:
         if len(_H) > 100: _H.clear()
         _H[key] = E.hosting(n, c, b)
