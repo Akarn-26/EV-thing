@@ -28,7 +28,15 @@ def gen(n, seed, mix=(.2, .3, .5)):   # ASSUMED EVs; mix = share of Strict / Bal
                         mode=0 if m < mix[0] else 1 if m < mix[0] + mix[1] else 2, boost=0))
     return out
 
-def inpeak(i, c): return c["peak_start"] <= (T0 + i * S) % 24 < c["peak_end"]
+def inpeak(i, c):
+    h, a, b = (T0 + i * S) % 24, c["peak_start"], c["peak_end"]
+    return a <= h < b if a <= b else h >= a or h < b
+
+def auto_peak(base):              # peak hours = the busy stretch around the highest building load
+    lo, hi = min(base), max(base); th = lo + .6 * (hi - lo); a = b = base.index(hi)
+    while a > 0 and base[a - 1] >= th: a -= 1
+    while b < len(base) - 1 and base[b + 1] >= th: b += 1
+    return (T0 * 4 + a) // 4 % 24, -(-(T0 * 4 + b + 1) // 4) % 24
 
 def schedule_simple(evs, c, base, coord):
     """coord=False: baseline, everyone charges at full power on plug-in.
@@ -65,10 +73,21 @@ def credits(evs, c, U, C):
 
 def per_credit(c, total): return min(5.0, c["share"] * c["savings"] / max(1, total))   # never pays more than saved
 
+def _trial(n, c, base):
+    ev = gen(n, 99); U, C = schedule(ev, c, base, False), schedule(ev, c, base, True)
+    pk, missed, cap = max(C[1]), len(C[2]), c["limit"] * c["margin"]
+    v = "Safe" if pk <= cap + .01 and not missed else "Marginal" if pk <= c["limit"] + .01 and missed <= max(1, n // 10) else "Upgrade needed"
+    return v, U, C, pk, missed
+
 def hosting(n, c, base):
-    ev = gen(n, 99); U, C = schedule(ev, c, base, False), schedule(ev, c, base, True); pk = max(C[1])
-    v = "Safe" if pk <= c["limit"] * c["margin"] and not C[2] else "Marginal" if pk <= c["limit"] else "Upgrade needed"
-    return dict(verdict=v, peak=round(pk), uncoord_peak=round(max(U[1])), violations=sum(x > c["limit"] for x in U[1]), missed=len(C[2]))
+    v, U, C, pk, missed = _trial(n, c, base)
+    lo, hi = 0, 60                # largest charger count that is still Safe
+    while lo < hi:
+        m = (lo + hi + 1) // 2
+        if _trial(m, c, base)[0] == "Safe": lo = m
+        else: hi = m - 1
+    return dict(verdict=v, peak=round(pk), uncoord_peak=round(max(U[1])), violations=sum(x > c["limit"] for x in U[1]), missed=missed,
+                max_safe=lo, base=base, unco=U[1], coord=C[1], base_peak=round(max(base)), safe=round(c["limit"] * c["margin"]))
 
 # Engine switch. Default: Yash's LP optimizer (copy kept in vendor/). Falls back to the simple rule if it fails.
 # ENGINE=simple forces the simple rule. The optimizer is imported lazily (see warmup) so the web server can open its port first.
@@ -96,4 +115,3 @@ def schedule(evs, c, base, coord):
     except Exception: ENGINE = "simple"; return _simple(evs, c, base, coord)
     try: return lp.schedule(evs, c, base, coord, _simple)
     except Exception: return _simple(evs, c, base, coord)
-

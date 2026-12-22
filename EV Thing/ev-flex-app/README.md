@@ -64,6 +64,10 @@ Stop the app, delete `ev.db`, start again.
 
 ---
 
+## Input checks
+
+The screens block negative numbers, and the server rejects out-of-range values when settings, scenarios, EVs or CSV files are saved. Demo controls are in **RWA > Demo**; **Add an EV** (flat number such as `B-209`) is in **RWA > Schedule**.
+
 ## Features
 
 | Group | Feature | Where |
@@ -153,7 +157,8 @@ The demo clock is wall-clock time multiplied by a speed (1 hour = 10 s by defaul
 | Building load | `data/base_load.csv`, generated, made-up curve | Replace the file (columns `time,base_kw`, one row per 15 min from 18:00), or put `rwa_user_predictions_24h.json` (key `rwa_base_load`, 96 values) in `data/`, or set `BASE_JSON=/path/to/file.json` |
 | EVs | 8 seeded EVs | **RWA > Schedule > Import EVs from CSV** (replaces current EVs, creates logins), or residents edit their own plan, or **Add an EV** |
 | Tariff | Default tiers (₹10.50 peak 18-22, ₹4.50 night, ₹7.00 otherwise) | Put `data/electricity_tariffs.csv` in the folder, columns `hour,tod_tariff_inr` |
-| Limit, margin, peak hours | 100 kW, 90%, 19:00-23:00 | Dashboard > Settings |
+| Limit, margin | 100 kW, 90% | Dashboard > Settings |
+| Peak hours | Found automatically from the building load (the busy stretch around the highest load) | Untick the box in Dashboard > Settings to type them |
 | Savings and rebate share | ₹12,000, 50% (placeholder) | `config` table in `ev.db` (`savings`, `share`) |
 | SOC and state | Built-in fake board | See [ESP32 link](#esp32-link) |
 
@@ -297,3 +302,7 @@ Run one server process only. The demo clock and board state live in memory.
 ## Credits
 
 Built by the DFP-31 team (IIITDM Jabalpur). App layer (screens, login, database, credits, demo): Alok Karn. The scheduling code in `vendor/src` is copied from the team's scheduler repository and keeps that project's license and authorship.
+
+## Deploying on Render
+
+Start command `python app.py`, health check `/healthz`, set `SECRET_KEY`, run one instance. Free services sleep after 15 idle minutes and lose local files (including `ev.db`) on sleep, restart or redeploy. To keep data, use a paid service with a persistent disk and set `DB_PATH` to a file on it, for example `/var/data/ev.db`.

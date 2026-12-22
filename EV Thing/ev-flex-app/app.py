@@ -1,4 +1,4 @@
-import csv, io, hashlib, hmac, os, secrets, sqlite3, time, threading
+import csv, io, hashlib, hmac, os, re, secrets, sqlite3, time, threading
 T_BOOT = time.time()
 def log(m): print(f"[boot +{time.time() - T_BOOT:.1f}s] {m}", flush=True)   # shows up in Render's Logs tab
 from contextlib import closing, asynccontextmanager
@@ -8,14 +8,18 @@ log("fastapi loaded")
 import engine as E, esp32
 log("engine loaded")
 
-HERE = os.path.dirname(os.path.abspath(__file__)); DB = f"{HERE}/ev.db"; CSV = f"{HERE}/data/base_load.csv"; BASE_JSON = os.environ.get("BASE_JSON") or f"{HERE}/data/rwa_user_predictions_24h.json"
+HERE = os.path.dirname(os.path.abspath(__file__)); DB = os.environ.get("DB_PATH") or f"{HERE}/ev.db"; CSV = f"{HERE}/data/base_load.csv"; BASE_JSON = os.environ.get("BASE_JSON") or f"{HERE}/data/rwa_user_predictions_24h.json"
 
 @asynccontextmanager
 async def lifespan(_):
-    threading.Thread(target=E.warmup, daemon=True).start()     # optimizer loads after the port is open
+    threading.Thread(target=lambda: (E.warmup(), state()), daemon=True).start()     # optimizer loads after the port is open
     log("startup complete"); yield
 
 app = FastAPI(lifespan=lifespan); app.add_middleware(SessionMiddleware, secret_key=os.environ.get("SECRET_KEY", "dev-only-change-me"))
+@app.middleware("http")
+async def no_stale(r: Request, call_next):      # a redeploy must show up at once, and live data is never cached
+    out = await call_next(r); out.headers["Cache-Control"] = "no-store" if r.url.path.startswith("/api/") else "no-cache"; return out
+_H = {}
 LOCK = threading.Lock()
 SIM = dict(on=False, t0=0, spd=10, slot=0, bd={}, soc={}, st={}, posted=set(), run=0)
 
@@ -44,13 +48,27 @@ def init():     # E1: SQLite + CSV, with ASSUMED seed data on first run
                               (e["id"], "DEFER", 10 + 4 * j, 1.3, 0 if e["mode"] == 0 else 12 + (e["id"] * 7 + j * 13) % 30, f"S-seed-{j}"))
             for k, v in dict(limit=100, margin=.9, peak_start=19, peak_end=23, base_scale=1, share=.5, savings=12000, boost_cost=20, boost_limit=3).items():
                 c.execute("insert into config values(?,?)", (k, v))
+        c.execute("insert or ignore into config values('peak_auto',1)")
         c.commit()
 
 def chk(r, role):
     if r.session.get("role") != role: raise HTTPException(401, "Please log in with the right account.")
 def rwa(r: Request): chk(r, "rwa")
 def res(r: Request): chk(r, "resident")
-def cfg(): return {r["k"]: r["v"] for r in q("select * from config")}
+def cfg():
+    c = {r["k"]: r["v"] for r in q("select * from config")}
+    if c.get("peak_auto", 1): c["peak_start"], c["peak_end"] = E.auto_peak(E.load_base(CSV, c["base_scale"]))
+    return c
+def num(d, k, lo, hi, label):
+    try: x = float(d[k])
+    except (KeyError, TypeError, ValueError): x = None
+    if x is None or not lo <= x <= hi: raise HTTPException(400, f"{label} must be between {lo} and {hi}.")
+    return x
+LIMITS = dict(limit=(10, 2000, "Limit (kW)"), margin=(.5, 1, "Safety margin"), peak_start=(0, 23, "Peak start"), peak_end=(0, 24, "Peak end"), base_scale=(.1, 3, "Base load scale"), peak_auto=(0, 1, "Automatic peak"))
+def save_cfg(d, keys):
+    vals = [(num(d, k, *LIMITS[k]), k) for k in keys if k in d]      # check everything before saving anything
+    for v in vals: run("update config set v=? where k=?", *v)
+def add_user(flat, eid): run("insert or ignore into users(username,pw,role,ev_id) values(?,?,'resident',?)", flat.replace("-", "").lower(), hp("ev@1234"), eid)
 _ST = {}
 def _mt(p):
     try: return os.path.getmtime(p)
@@ -91,32 +109,49 @@ def overview():
                 rows=[evrow(e, C, c, cr) for e in ev], per_credit=round(pcredit(c, cr), 2), pool=c["share"] * c["savings"])
 @app.post("/api/settings", dependencies=[Depends(rwa)])
 def settings(d: dict = Body(...)):
-    for k in ("limit", "margin", "peak_start", "peak_end", "base_scale"):
-        if k in d: run("update config set v=? where k=?", float(d[k]), k)
+    save_cfg(d, LIMITS)
     return dict(ok=True)
 @app.get("/api/hosting", dependencies=[Depends(rwa)])
-def hosting(n: int = 10): c = cfg(); return E.hosting(min(60, n), c, E.load_base(CSV, c["base_scale"]))
+def hosting(n: int = 10):
+    c = cfg(); b = E.load_base(CSV, c["base_scale"]); n = max(1, min(60, n)); key = (n, repr(c), tuple(b), E.ENGINE)
+    if key not in _H:
+        if len(_H) > 100: _H.clear()
+        _H[key] = E.hosting(n, c, b)
+    return dict(_H[key], cfg=c)
 @app.post("/api/scenario", dependencies=[Depends(rwa)])     # F1
 def scenario(d: dict = Body(...)):
-    n, mix = max(1, min(40, int(d["n"]))), d.get("mix", [.2, .3, .5]); t = sum(mix) or 1; mix = [m / t for m in mix]
-    SIM["on"] = False; run("delete from evs where id>?", n)
+    n = int(num(d, "n", 1, 40, "Number of EVs")); raw = d.get("mix", [.2, .3, .5])
+    mix = [num({"m": m}, "m", 0, 1, "Flexibility share") for m in raw]; t = sum(mix)
+    if len(mix) != 3 or not t: raise HTTPException(400, "Give three flexibility shares that add up to 100%.")
+    mix = [m / t for m in mix]; save_cfg(d, ("limit", "base_scale"))
+    SIM["on"] = False; run("delete from evs where id>?", n); run("delete from users where ev_id>?", n)
     for e in E.gen(n, 7, mix):
         if q("select 1 from evs where id=?", e["id"]): run("update evs set mode=? where id=?", e["mode"], e["id"])
         else: run("insert into evs values(?,?,?,?,?,?,?,?,?,0)", *[e[k] for k in ("id", "flat", "bat", "mk", "soc0", "tgt", "plug", "ready", "mode")])
-    for k in ("limit", "base_scale"):
-        if k in d: run("update config set v=? where k=?", float(d[k]), k)
+    for e in q("select id, flat from evs"): add_user(e["flat"], e["id"])
     return dict(ok=True)
 @app.post("/api/evs", dependencies=[Depends(rwa)])           # B1 add EV
 def add_ev(d: dict = Body(...)):
-    flat = str(d["flat"]).strip().upper(); eid = (q("select max(id) m from evs")[0]["m"] or 0) + 1
-    run("insert into evs values(?,?,?,?,?,?,?,?,?,0)", eid, flat, float(d["bat"]), float(d["mk"]), float(d["soc0"]), .8, int(d.get("plug", 0)), 48, 1)
-    run("insert or ignore into users(username,pw,role,ev_id) values(?,?,'resident',?)", flat.replace("-", "").lower(), hp("ev@1234"), eid); return dict(ok=True)
+    flat = str(d.get("flat", "")).strip().upper()
+    if not re.fullmatch(r"[A-Z]{1,2}-?\d{1,4}", flat): raise HTTPException(400, "Flat number should look like B-209.")
+    if q("select 1 from users where username=?", flat.replace("-", "").lower()): raise HTTPException(400, f"Flat {flat} already has an EV.")
+    bat, mk = num(d, "bat", 10, 120, "Battery (kWh)"), num(d, "mk", 1, 22, "Charging power (kW)")
+    soc0, tgt = num(d, "soc0", 0, .99, "Current charge"), num(d, "tgt", .01, 1, "Target charge")
+    plug, ready, mode = int(num(d, "plug", 0, 40, "Plug-in slot")), int(num(d, "ready", 44, 56, "Ready-by slot")), int(num(d, "mode", 0, 2, "Mode"))
+    if soc0 >= tgt: raise HTTPException(400, "Target charge must be above the current charge.")
+    eid = (q("select max(id) m from evs")[0]["m"] or 0) + 1
+    SIM["on"] = False; run("insert into evs values(?,?,?,?,?,?,?,?,?,0)", eid, flat, bat, mk, soc0, tgt, plug, ready, mode); add_user(flat, eid); return dict(ok=True)
 @app.post("/api/import/ev-sessions", dependencies=[Depends(rwa)])   # same columns as Yash's ev_sessions.csv
 def import_evs(d: dict = Body(...)):
     rows = list(csv.DictReader(io.StringIO(str(d.get("csv", "")))))
     need = {"arrival_time", "departure_time", "initial_soc", "target_soc", "battery_capacity_kwh", "max_charge_power_kw", "flexibility_opt_in"}
     if not rows or not need <= set(rows[0]): raise HTTPException(400, "Need a CSV with columns: " + ", ".join(sorted(need)))
     slot = lambda t: ((int(t.split(":")[0]) * 60 + int(t.split(":")[1]) - 1080) % 1440) // 15
+    try:                                            # reject bad files before anything is deleted
+        ok = all(float(r["battery_capacity_kwh"]) > 0 and float(r["max_charge_power_kw"]) > 0 and 0 <= float(r["initial_soc"]) <= 1 and 0 <= float(r["target_soc"]) <= 1
+                 and int(r["flexibility_opt_in"]) in (0, 1) and all(re.fullmatch(r"\s*\d{1,2}:\d\d\s*", r[k]) for k in ("arrival_time", "departure_time")) for r in rows)
+    except (TypeError, ValueError): ok = False
+    if not ok: raise HTTPException(400, "The CSV has a negative, missing or invalid value. Nothing was changed.")
     SIM["on"] = False
     for t in ("evs", "ledger"): run(f"delete from {t}")
     run("delete from users where role='resident'")
@@ -133,6 +168,11 @@ def ledger(): return [dict(r, entry=f"L-{r['id']:06d}", flat=(q("select flat fro
 def reverse(d: dict = Body(...)):
     o = q("select * from ledger where id=?", int(d["id"])); why = str(d.get("reason", "")).strip()
     if not o or not why: raise HTTPException(400, "Pick an entry and give a written reason.")
+    x = o[0]
+    if str(x["note"]).startswith("Reversal of") or q("select 1 from ledger where note like ?", f"Reversal of L-{x['id']:06d}:%"):
+        raise HTTPException(400, "This entry is already a reversal, or has already been reversed.")
+    if balance(x["ev_id"]) - x["credits"] < 0: raise HTTPException(400, "Those credits are already spent, so reversing would make the balance negative.")
+    if x["type"] == "BOOST": run("update evs set boost=0 where id=?", x["ev_id"])
     run("insert into ledger(ev_id,type,credits,status,schedule_id,note) values(?,'ADJUST',?,'Settled',?,?)", o[0]["ev_id"], -o[0]["credits"], o[0]["schedule_id"], f"Reversal of L-{o[0]['id']:06d}: {why}"); return dict(ok=True)
 
 # ---------- resident ----------
@@ -170,15 +210,16 @@ def advance():
             s = SIM["slot"]
             for e in ev:
                 st, kw = slotstate(e, s, C); SIM["soc"][e["id"]] = SIM["bd"][e["id"]].step(e["id"], st, kw, e["bat"], E.S); SIM["st"][e["id"]] = (st, kw, s)
+                if s + 1 == e["ready"]: SIM["dep"][e["id"]] = SIM["soc"][e["id"]]
                 if s + 1 == e["ready"] and SIM["soc"][e["id"]] >= e["tgt"] - .001 and cr[e["id"]]["credits"] > 0 and e["id"] not in SIM["posted"]:   # D1: credit posts after departure with target met
                     x = cr[e["id"]]; SIM["posted"].add(e["id"])
-                    run("insert into ledger(ev_id,type,kwh,w,credits,status,schedule_id,note) values(?,'DEFER',?,?,?,'Available',?,'Peak 7-11 PM avoided')", e["id"], x["kwh"], x["w"], x["credits"], SIM["sid"])
+                    run("insert into ledger(ev_id,type,kwh,w,credits,status,schedule_id,note) values(?,'DEFER',?,?,?,'Available',?,'Moved out of the busy period')", e["id"], x["kwh"], x["w"], x["credits"], SIM["sid"])
             SIM["slot"] += 1
         if SIM["slot"] >= E.N: SIM["on"] = False
 @app.post("/api/sim/start", dependencies=[Depends(rwa)])
 def sim_start(d: dict = Body(default={})):
     ev = q("select * from evs"); run("update evs set boost=0")
-    SIM.update(sid=time.strftime("S-%Y-%m-%d-%H%M"), on=True, t0=time.time(), spd=float(d.get("spd", 10)), slot=0, posted=set(), run=SIM["run"] + 1, soc={e["id"]: e["soc0"] for e in ev}, st={},
+    SIM.update(sid=time.strftime("S-%Y-%m-%d-%H%M"), on=True, t0=time.time(), spd=float(d.get("spd", 10)), slot=0, posted=set(), dep={}, run=SIM["run"] + 1, soc={e["id"]: e["soc0"] for e in ev}, st={},
                bd={e["id"]: esp32.make_board(e["id"], e["soc0"] + .005 * e["plug"]) for e in ev}); return dict(ok=True)
 @app.post("/api/sim/stop", dependencies=[Depends(rwa)])
 def sim_stop(): SIM["on"] = False; return dict(ok=True)
@@ -189,8 +230,11 @@ def status(r: Request):
     for e in ev:
         if r.session["role"] == "resident" and e["id"] != r.session["ev"]: continue
         st, kw, ss = SIM["st"].get(e["id"], ("idle", 0, 0)); w = E.why(e, ss, C[1], c) if st == "paused" else None
-        live.append(dict(id=e["id"], flat=e["flat"], soc=SIM["soc"].get(e["id"], e["soc0"]), state=st, kw=round(kw, 1), why=w, tgt=e["tgt"], left=max(0, round((e["tgt"] - SIM["soc"].get(e["id"], e["soc0"])) * e["bat"] / e["mk"], 1)) if st != "travelling" else None))
-    return dict(on=SIM["on"], slot=SIM["slot"], clock=E.hhmm(min(SIM["slot"], E.N - 1)), started=SIM["run"] > 0, live=live, board=("USB" if esp32.PORTS else "MQTT" if esp32.MQTT_NODES else "fake"), engine=E.ENGINE)
+        live.append(dict(id=e["id"], flat=e["flat"], soc=SIM.get("dep", {}).get(e["id"]) if st == "travelling" else SIM["soc"].get(e["id"], e["soc0"]), gone=st == "travelling" and ss >= e["ready"], state=st, kw=round(kw, 1), why=w, tgt=e["tgt"], left=max(0, round((e["tgt"] - SIM["soc"].get(e["id"], e["soc0"])) * e["bat"] / e["mk"], 1)) if st != "travelling" else None))
+    return dict(on=SIM["on"], slot=SIM["slot"], clock=E.hhmm(min(SIM["slot"], E.N - 1)), started=SIM["run"] > 0, live=live, board=("USB" if esp32.PORTS else "MQTT" if esp32.MQTT_NODES else "fake"), engine=E.ENGINE, base=round(b[s]), cap=round(c["limit"] * c["margin"]))
+
+@app.get("/healthz")           # set this as the Health Check Path on Render
+def healthz(): return dict(ok=True)
 
 @app.get("/healthz")           # set this as the Health Check Path on Render
 def healthz(): return dict(ok=True)
@@ -202,4 +246,3 @@ else: log("WARNING: static/ folder not found, front end will not be served")
 if os.environ.get("SECRET_KEY") is None: log("WARNING: SECRET_KEY not set, using the insecure default")
 if __name__ == "__main__":
     import uvicorn; uvicorn.run(app, host="0.0.0.0" if "PORT" in os.environ else "127.0.0.1", port=int(os.environ.get("PORT", 8000)))
-
