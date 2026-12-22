@@ -1,4 +1,4 @@
-import csv, io, hashlib, hmac, os, re, secrets, sqlite3, time, threading
+import csv, io, hashlib, hmac, os, random, re, secrets, sqlite3, time, threading
 T_BOOT = time.time()
 def log(m): print(f"[boot +{time.time() - T_BOOT:.1f}s] {m}", flush=True)   # shows up in Render's Logs tab
 from contextlib import closing, asynccontextmanager
@@ -54,7 +54,9 @@ def init():     # E1: SQLite + CSV, with ASSUMED seed data on first run
 def chk(r, role):
     if r.session.get("role") != role: raise HTTPException(401, "Please log in with the right account.")
 def rwa(r: Request): chk(r, "rwa")
-def res(r: Request): chk(r, "resident")
+def res(r: Request):
+    chk(r, "resident")
+    if not q("select 1 from evs where id=?", r.session.get("ev")): raise HTTPException(401, "This car was removed. Please contact your RWA.")
 def cfg():
     c = {r["k"]: r["v"] for r in q("select * from config")}
     if c.get("peak_auto", 1): c["peak_start"], c["peak_end"] = E.auto_peak(E.load_base(CSV, c["base_scale"]))
@@ -73,11 +75,23 @@ _ST = {}
 def _mt(p):
     try: return os.path.getmtime(p)
     except OSError: return 0
-def state():                    # cached: the LP only re-runs when settings, EVs or data files change (status polls every 1.5 s)
-    c = cfg(); ev = q("select * from evs order by id"); key = repr((c, ev, _mt(CSV), _mt(BASE_JSON), E.ENGINE)); s = _ST.get("s")
+def compute(slot, c, ev):
+    key = repr((c, ev, _mt(CSV), _mt(BASE_JSON), E.ENGINE)); s = _ST.get(slot)
     if s and s[0] == key: return s[1]
     b = E.load_base(CSV, c["base_scale"]); U, C = E.schedule(ev, c, b, False), E.schedule(ev, c, b, True)
-    val = (c, b, ev, U, C, E.credits(ev, c, U, C)); _ST["s"] = (key, val); return val
+    val = (c, b, ev, U, C, E.credits(ev, c, U, C)); _ST[slot] = (key, val); return val
+def state(): return compute("real", cfg(), q("select * from evs order by id"))
+def shares(n, pct):             # exact counts for the percentages typed, in a fixed order: same input, same result
+    raw = [n * p / 100 for p in pct]; k = [int(x) for x in raw]
+    for i in sorted(range(3), key=lambda i: k[i] - raw[i])[:n - sum(k)]: k[i] += 1
+    m = [0] * k[0] + [1] * k[1] + [2] * k[2]; random.Random(7).shuffle(m); return m
+def demo_state():               # a saved what-if night built from COPIES of the cars; the real ones are never changed
+    c = cfg()
+    if not c.get("sc_on"): return state()
+    n = int(c["sc_n"]); ev = q("select * from evs order by id")[:n]
+    ev += [dict(e, id=1000 + e["id"], flat=f"Demo-{e['id']}") for e in E.gen(n, 7)[len(ev):]]
+    for e, m in zip(ev, shares(n, [c["sc_s"], c["sc_b"], c["sc_f"]])): e.update(mode=m, boost=0)
+    return compute("demo", dict(c, limit=c["sc_limit"], base_scale=c["sc_base"]), ev)
 def balance(eid): return sum(r["credits"] for r in q("select credits from ledger where ev_id=?", eid))
 def pcredit(c, cr):
     return E.per_credit(c, sum(r["credits"] for r in q("select credits from ledger where credits>0 and type='DEFER'")) + sum(x["credits"] for x in cr.values()))
@@ -118,18 +132,27 @@ def hosting(n: int = 10):
         if len(_H) > 100: _H.clear()
         _H[key] = E.hosting(n, c, b)
     return dict(_H[key], cfg=c)
-@app.post("/api/scenario", dependencies=[Depends(rwa)])     # F1
+@app.get("/api/scenario", dependencies=[Depends(rwa)])
+def get_scenario():
+    c, b, ev, U, C, cr = demo_state(); n = len(ev)
+    pct = [c["sc_s"], c["sc_b"], c["sc_f"]] if c.get("sc_on") else [round(100 * sum(e["mode"] == m for e in ev) / max(1, n)) for m in (0, 1)]
+    if len(pct) == 2: pct.append(100 - sum(pct))
+    return dict(on=bool(c.get("sc_on")), n=n, pct=[round(p) for p in pct], cfg=c, base=b, unco=U[1], coord=C[1])
+@app.post("/api/scenario", dependencies=[Depends(rwa)])     # F1: saved in the database, separate from real cars and settings
 def scenario(d: dict = Body(...)):
-    n = int(num(d, "n", 1, 40, "Number of EVs")); raw = d.get("mix", [.2, .3, .5])
-    mix = [num({"m": m}, "m", 0, 1, "Flexibility share") for m in raw]; t = sum(mix)
-    if len(mix) != 3 or not t: raise HTTPException(400, "Give three flexibility shares that add up to 100%.")
-    mix = [m / t for m in mix]; save_cfg(d, ("limit", "base_scale"))
-    SIM["on"] = False; run("delete from evs where id>?", n); run("delete from users where ev_id>?", n)
-    for e in E.gen(n, 7, mix):
-        if q("select 1 from evs where id=?", e["id"]): run("update evs set mode=? where id=?", e["mode"], e["id"])
-        else: run("insert into evs values(?,?,?,?,?,?,?,?,?,0)", *[e[k] for k in ("id", "flat", "bat", "mk", "soc0", "tgt", "plug", "ready", "mode")])
-    for e in q("select id, flat from evs"): add_user(e["flat"], e["id"])
+    mix = d.get("mix") or []
+    if len(mix) != 3: raise HTTPException(400, "Give three flexibility shares.")
+    pct = [100 * num({"m": m}, "m", 0, 1, "Flexibility share") for m in mix]
+    if abs(sum(pct) - 100) > .5: raise HTTPException(400, "The flexibility shares must add up to 100%.")
+    vals = dict(sc_n=int(num(d, "n", 1, 40, "Number of EVs")), sc_limit=num(d, "limit", *LIMITS["limit"]), sc_base=num(d, "base_scale", *LIMITS["base_scale"]),
+                sc_s=pct[0], sc_b=pct[1], sc_f=pct[2], sc_on=1)
+    SIM["on"] = False; SIM["run"] = 0; SIM["st"] = {}; SIM["soc"] = {}
+    for k, v in vals.items(): run("insert or replace into config values(?,?)", k, v)
     return dict(ok=True)
+@app.post("/api/scenario/clear", dependencies=[Depends(rwa)])
+def clear_scenario():
+    SIM["on"] = False; SIM["run"] = 0; SIM["st"] = {}; SIM["soc"] = {}
+    run("insert or replace into config values('sc_on',0)"); return dict(ok=True)
 @app.post("/api/evs", dependencies=[Depends(rwa)])           # B1 add EV
 def add_ev(d: dict = Body(...)):
     flat = str(d.get("flat", "")).strip().upper()
@@ -139,8 +162,16 @@ def add_ev(d: dict = Body(...)):
     soc0, tgt = num(d, "soc0", 0, .99, "Current charge"), num(d, "tgt", .01, 1, "Target charge")
     plug, ready, mode = int(num(d, "plug", 0, 40, "Plug-in slot")), int(num(d, "ready", 44, 56, "Ready-by slot")), int(num(d, "mode", 0, 2, "Mode"))
     if soc0 >= tgt: raise HTTPException(400, "Target charge must be above the current charge.")
-    eid = (q("select max(id) m from evs")[0]["m"] or 0) + 1
+    eid = (q("select max(i) m from (select max(id) i from evs union all select max(ev_id) from ledger)")[0]["m"] or 0) + 1   # never reuse a removed id
     SIM["on"] = False; run("insert into evs values(?,?,?,?,?,?,?,?,?,0)", eid, flat, bat, mk, soc0, tgt, plug, ready, mode); add_user(flat, eid); return dict(ok=True)
+@app.post("/api/evs/update", dependencies=[Depends(rwa)])
+def update_ev(d: dict = Body(...)):
+    eid = int(num(d, "id", 1, 1e9, "EV")); bat, mk = num(d, "bat", 10, 120, "Battery (kWh)"), num(d, "mk", 1, 22, "Charging power (kW)")
+    run("update evs set bat=?, mk=? where id=?", bat, mk, eid); return dict(ok=True)
+@app.post("/api/evs/remove", dependencies=[Depends(rwa)])
+def remove_ev(d: dict = Body(...)):
+    eid = int(num(d, "id", 1, 1e9, "EV")); SIM["on"] = False
+    run("delete from evs where id=?", eid); run("delete from users where ev_id=?", eid); return dict(ok=True)
 @app.post("/api/import/ev-sessions", dependencies=[Depends(rwa)])   # same columns as Yash's ev_sessions.csv
 def import_evs(d: dict = Body(...)):
     rows = list(csv.DictReader(io.StringIO(str(d.get("csv", "")))))
@@ -183,7 +214,7 @@ def my_ev(r: Request):
                 ledger=[dict(r, entry=f"L-{r['id']:06d}") for r in q("select * from ledger where ev_id=? order by id desc limit 10", e["id"])])
 @app.post("/api/me/ev", dependencies=[Depends(res)])
 def save_ev(r: Request, d: dict = Body(...)):
-    e = q("select * from evs where id=?", r.session["ev"])[0]; v = {k: float(d.get(k, e[k])) for k in ("bat", "mk", "soc0", "tgt")}; ready, mode = int(d.get("ready", e["ready"])), int(d.get("mode", e["mode"]))
+    e = q("select * from evs where id=?", r.session["ev"])[0]; v = {k: float(d.get(k, e[k])) for k in ("soc0", "tgt")}; v.update(bat=e["bat"], mk=e["mk"]); ready, mode = int(d.get("ready", e["ready"])), int(d.get("mode", e["mode"]))
     if not (10 <= v["bat"] <= 120 and 1 <= v["mk"] <= 22 and 0 <= v["soc0"] < v["tgt"] <= 1 and e["plug"] < ready <= E.N and mode in (0, 1, 2)): raise HTTPException(400, "Check the values: target must be above current charge.")
     run("update evs set bat=?,mk=?,soc0=?,tgt=?,ready=?,mode=? where id=?", v["bat"], v["mk"], v["soc0"], v["tgt"], ready, mode, e["id"]); return dict(ok=True)
 @app.post("/api/me/boost", dependencies=[Depends(res)])      # D3
@@ -205,20 +236,20 @@ def slotstate(e, s, C):
 def advance():
     with LOCK:
         if not SIM["on"]: return
-        c, b, ev, U, C, cr = state(); tgt = min(E.N, int((time.time() - SIM["t0"]) / (SIM["spd"] * E.S)))
+        c, b, ev, U, C, cr = demo_state(); tgt = min(E.N, int((time.time() - SIM["t0"]) / (SIM["spd"] * E.S)))
         while SIM["slot"] < tgt:
             s = SIM["slot"]
             for e in ev:
                 st, kw = slotstate(e, s, C); SIM["soc"][e["id"]] = SIM["bd"][e["id"]].step(e["id"], st, kw, e["bat"], E.S); SIM["st"][e["id"]] = (st, kw, s)
                 if s + 1 == e["ready"]: SIM["dep"][e["id"]] = SIM["soc"][e["id"]]
-                if s + 1 == e["ready"] and SIM["soc"][e["id"]] >= e["tgt"] - .001 and cr[e["id"]]["credits"] > 0 and e["id"] not in SIM["posted"]:   # D1: credit posts after departure with target met
+                if s + 1 == e["ready"] and SIM["soc"][e["id"]] >= e["tgt"] - .001 and cr[e["id"]]["credits"] > 0 and e["id"] not in SIM["posted"] and not c.get("sc_on"):   # D1: credit posts after departure with target met
                     x = cr[e["id"]]; SIM["posted"].add(e["id"])
                     run("insert into ledger(ev_id,type,kwh,w,credits,status,schedule_id,note) values(?,'DEFER',?,?,?,'Available',?,'Moved out of the busy period')", e["id"], x["kwh"], x["w"], x["credits"], SIM["sid"])
             SIM["slot"] += 1
         if SIM["slot"] >= E.N: SIM["on"] = False
 @app.post("/api/sim/start", dependencies=[Depends(rwa)])
 def sim_start(d: dict = Body(default={})):
-    ev = q("select * from evs"); run("update evs set boost=0")
+    run("update evs set boost=0"); ev = demo_state()[2]
     SIM.update(sid=time.strftime("S-%Y-%m-%d-%H%M"), on=True, t0=time.time(), spd=float(d.get("spd", 10)), slot=0, posted=set(), dep={}, run=SIM["run"] + 1, soc={e["id"]: e["soc0"] for e in ev}, st={},
                bd={e["id"]: esp32.make_board(e["id"], e["soc0"] + .005 * e["plug"]) for e in ev}); return dict(ok=True)
 @app.post("/api/sim/stop", dependencies=[Depends(rwa)])
@@ -226,15 +257,12 @@ def sim_stop(): SIM["on"] = False; return dict(ok=True)
 @app.get("/api/status")
 def status(r: Request):
     if not r.session.get("role"): raise HTTPException(401, "Log in first.")
-    advance(); c, b, ev, U, C, cr = state(); s = min(SIM["slot"], E.N - 1); live = []
+    advance(); c, b, ev, U, C, cr = demo_state(); s = min(SIM["slot"], E.N - 1); live = []
     for e in ev:
         if r.session["role"] == "resident" and e["id"] != r.session["ev"]: continue
         st, kw, ss = SIM["st"].get(e["id"], ("idle", 0, 0)); w = E.why(e, ss, C[1], c) if st == "paused" else None
         live.append(dict(id=e["id"], flat=e["flat"], soc=SIM.get("dep", {}).get(e["id"]) if st == "travelling" else SIM["soc"].get(e["id"], e["soc0"]), gone=st == "travelling" and ss >= e["ready"], state=st, kw=round(kw, 1), why=w, tgt=e["tgt"], left=max(0, round((e["tgt"] - SIM["soc"].get(e["id"], e["soc0"])) * e["bat"] / e["mk"], 1)) if st != "travelling" else None))
     return dict(on=SIM["on"], slot=SIM["slot"], clock=E.hhmm(min(SIM["slot"], E.N - 1)), started=SIM["run"] > 0, live=live, board=("USB" if esp32.PORTS else "MQTT" if esp32.MQTT_NODES else "fake"), engine=E.ENGINE, base=round(b[s]), cap=round(c["limit"] * c["margin"]))
-
-@app.get("/healthz")           # set this as the Health Check Path on Render
-def healthz(): return dict(ok=True)
 
 @app.get("/healthz")           # set this as the Health Check Path on Render
 def healthz(): return dict(ok=True)
